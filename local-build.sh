@@ -24,15 +24,15 @@ with zipfile.ZipFile(b/'unsigned.apk','w',zipfile.ZIP_DEFLATED,compresslevel=9) 
  z.write(b/'classes.dex','classes.dex')
  z.write('app/src/main/assets/xposed_init','assets/xposed_init')
 PY
-jarsigner -keystore signing/aosp-testkey.p12 -storetype PKCS12 -storepass android -keypass android -sigalg SHA256withRSA -digestalg SHA-256 -signedjar "$B/ZeroDeadZone-v1.0.apk" "$B/unsigned.apk" android
-jarsigner -verify -verbose "$B/ZeroDeadZone-v1.0.apk" > "$B/reports/apk-signature-verification.txt"
-CERT_SHA256=$(keytool -printcert -jarfile "$B/ZeroDeadZone-v1.0.apk" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}')
+jarsigner -keystore signing/aosp-testkey.p12 -storetype PKCS12 -storepass android -keypass android -sigalg SHA256withRSA -digestalg SHA-256 -signedjar "$B/ZeroDeadZone-v1.1.apk" "$B/unsigned.apk" android
+jarsigner -verify -verbose "$B/ZeroDeadZone-v1.1.apk" > "$B/reports/apk-signature-verification.txt"
+CERT_SHA256=$(keytool -printcert -jarfile "$B/ZeroDeadZone-v1.1.apk" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}')
 EXPECTED_CERT_SHA256='A4:0D:A8:0A:59:D1:70:CA:A9:50:CF:15:C1:8C:45:4D:47:A3:9B:26:98:9D:8B:64:0E:CD:74:5B:A7:1B:F5:DC'
 if [ "$CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
   echo "Unexpected signing certificate SHA-256: $CERT_SHA256" >&2
   exit 1
 fi
 printf '%s\n' "$CERT_SHA256" > "$B/reports/certificate-sha256.txt"
-unzip -t "$B/ZeroDeadZone-v1.0.apk" > "$B/reports/zip-test.txt"
-sha256sum "$B/ZeroDeadZone-v1.0.apk" > "$B/reports/sha256.txt"
-echo "BUILT $B/ZeroDeadZone-v1.0.apk"
+unzip -t "$B/ZeroDeadZone-v1.1.apk" > "$B/reports/zip-test.txt"
+sha256sum "$B/ZeroDeadZone-v1.1.apk" > "$B/reports/sha256.txt"
+echo "BUILT $B/ZeroDeadZone-v1.1.apk"

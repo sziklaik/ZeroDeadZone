@@ -7,16 +7,9 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.io.File;
-import java.io.FileWriter;
-import java.io.IOException;
-import android.content.Context;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -26,7 +19,7 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * ZeroDeadZone v1.0.
+ * ZeroDeadZone v1.1 (tap/long-press tolerance regression test).
  *
  * Package-independent capability architecture:
  *
@@ -36,15 +29,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *    while its native tap/double-tap/long-press state remains untouched.
  *  - Framework ScaleGestureDetector span/min-span thresholds are removed for
  *    real multi-pointer gestures.
- *  - Chromium/WebView behavior is detected from runtime classes and content
- *    capabilities, never from browser package names.
+ *  - Chromium/WebView behavior is detected solely from runtime classes and
+ *    content capabilities. No target application's package name is consulted.
  *  - Custom controls are handled conservatively: zero touch slop is limited to
  *    semantically identifiable direct-drag controls, while custom scrollers use
  *    independent pre-slop visual prefixes and keep native click/long-click slop.
  *  - Compose is handled only through the stable AndroidComposeView boundary;
  *    no private/obfuscated Compose foundation class names are required.
  *
- * No target-application package name is used anywhere in the runtime logic.
+ * Preserve native Chromium touch slop for taps/long-presses. Chromium
+ * scrolling uses the original, independent pre-slop wheel-prefix path.
  */
 public final class Entry implements IXposedHookLoadPackage {
     private static final float FALLBACK_SLOP_DP = 8.0f;
@@ -62,32 +56,12 @@ public final class Entry implements IXposedHookLoadPackage {
     private static final ThreadLocal<Boolean> COMPOSE_DISCOVERY_GUARD =
             new ThreadLocal<Boolean>();
 
-    // Per-application TXT diagnostic. No LSPosed or logcat dependency.
-    // Writes are queued off the UI thread to avoid perturbing gesture timing.
-    private static volatile Context traceContext;
-    private static volatile String tracePackage = "unknown";
-    private static volatile String traceProcess = "unknown";
-    private static final AtomicInteger traceLines = new AtomicInteger(0);
-    private static final int TRACE_LIMIT = 2400;
-    private static final ExecutorService traceWriter = Executors.newSingleThreadExecutor(
-            new ThreadFactory() {
-                @Override public Thread newThread(Runnable r) {
-                    Thread t = new Thread(r, "ZeroDeadZone-txt-trace");
-                    t.setDaemon(true);
-                    return t;
-                }
-            });
-    private static volatile boolean traceFirst = true;
-
-    // Chromium-only rolling TXT, independent from the short Mathlab trace.
-    // The last two segments are retained even after a long browser session.
-    private static final long CHROMIUM_TRACE_MAX_BYTES = 5L * 1024L * 1024L;
-    private static final AtomicInteger chromiumTraceLines = new AtomicInteger(0);
-    private static final AtomicInteger chromiumGestureId = new AtomicInteger(0);
-
-
     private static volatile boolean hooked;
     private static volatile boolean chromiumProcess;
+    // Enabled only if the process actually contains Chromium's native helper.
+    // The WebView provider may supply it through a separate classloader.
+    private static final Set<Class<?>> NATIVE_SPAN_HOOKED = new HashSet<Class<?>>();
+    private static volatile boolean nativeSpanHookInstalled;
     private static volatile ClassLoader appClassLoader;
     private static volatile int originalTouchSlopPx = -1;
     private static volatile int originalPagingTouchSlopPx = -1;
@@ -136,7 +110,6 @@ public final class Entry implements IXposedHookLoadPackage {
     private static final ThreadLocal<State> CANVAS_NATIVE_TOUCH_STATE =
             new ThreadLocal<State>();
     private static final String EXTRA_CANVAS_STOCK_SLOP = "zdd_canvas_stock_slop";
-    private static final String EXTRA_CANVAS_OFFSET_BEFORE = "zdd_canvas_offset_before";
 
     // Cached framework GestureDetector internals.  They are resolved once per
     // non-Chromium process so the hot MOVE path does not perform field lookup.
@@ -166,21 +139,7 @@ public final class Entry implements IXposedHookLoadPackage {
         long downTime;
         boolean down;
         boolean multiTouch;
-        boolean traceGesture;
         boolean canvasNativeImmediate;
-        int canvasNativeMoveCount;
-        int traceMoves;
-        int traceDetectors;
-        int traceWheelCount;
-        // Pure diagnostics: the Chromium state machine is not modified.
-        boolean chromiumTrace;
-        int chromiumTraceId;
-        int chromiumTraceMove;
-        int chromiumTraceWheel;
-        boolean chromiumTraceOldNative;
-        boolean chromiumTraceOldEditor;
-        boolean chromiumTraceOldBypass;
-        float traceLastScrollX, traceLastScrollY;
         View target;
         // A horizontal pager/carousel ancestor owns directional arbitration.
         // Never call unrelated GestureDetector.onScroll listeners early while
@@ -208,7 +167,6 @@ public final class Entry implements IXposedHookLoadPackage {
         Object normalLeafDetector;
         float normalLeafManualScrollX;
         float normalLeafManualScrollY;
-        int normalLeafEarlyCount;
         boolean normalDirectFocusSynced;
         // The first native MOVE which crosses touch slop must include the
         // remaining raw displacement instead of losing the last 1-3 pixels.
@@ -297,13 +255,14 @@ public final class Entry implements IXposedHookLoadPackage {
             hooked = true;
         }
         appClassLoader = p.classLoader;
-        tracePackage = p.packageName == null ? "unknown" : p.packageName;
-        traceProcess = p.processName == null ? tracePackage : p.processName;
         chromiumProcess = isChromiumProcess(p);
+        // WebView providers can have a different ClassLoader from the app and
+        // can be initialized long after the process has loaded. Detect actual
+        // provider creation, regardless of the application's package name.
+        installWebViewProviderHook();
         installSlopObserverHook();
         installComposeLongPressHapticGuard();
         installGestureHook();
-        if (chromiumProcess) installChromiumLifecycleTrace();
         // Install the framework GestureDetector hook everywhere.  Runtime
         // gating prevents it from running on known standard scroll containers
         // or web content, so selection is based on UI capability rather than app.
@@ -318,11 +277,12 @@ public final class Entry implements IXposedHookLoadPackage {
         // content uses its own native C++ scale detector, so do not also patch
         // the framework detector in Chromium processes: running both paths can
         // create a tiny scale response as soon as the second finger lands.
-        if (!chromiumProcess) installScaleGestureDetectorImmediateHook();
+        // Framework scale thresholds are independent of single-finger touch slop.
+        // Do not collapse the native Chromium touch slop: it also protects taps.
+        installScaleGestureDetectorImmediateHook();
         if (chromiumProcess) {
             // Runtime-detected Chromium/WebView engines have a separate native
-            // minimum scaling span.  This is capability based: no browser package
-            // name is consulted.
+            // minimum scaling span. This is not an app-specific allow-list.
             installChromiumMinScalingSpanHook(p.classLoader);
         }
     }
@@ -377,16 +337,11 @@ public final class Entry implements IXposedHookLoadPackage {
                     f.setAccessible(true);
                     if (f.getInt(leaf) != stock) continue;
                     if (candidate != null) {
-                        trace("CANVAS SLOP ambiguous class=" + cls.getName()
-                                + " stock=" + stock + " fields="
-                                + candidate.getName() + "," + f.getName());
                         return false;
                     }
                     candidate = f;
                 }
                 if (candidate == null) {
-                    trace("CANVAS SLOP missing class=" + cls.getName()
-                            + " stock=" + stock);
                     return false;
                 }
                 final Field slop = candidate;
@@ -401,8 +356,6 @@ public final class Entry implements IXposedHookLoadPackage {
                         || horizontalDrag.getType() != Boolean.TYPE) return false;
                 verticalDrag.setAccessible(true);
                 horizontalDrag.setAccessible(true);
-                offsetGet.setAccessible(true);
-                final Method getOffset = offsetGet;
 
                 XposedBridge.hookMethod(nativeTouch, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam param) {
@@ -432,24 +385,8 @@ public final class Entry implements IXposedHookLoadPackage {
                             if (original <= 1 || original > 96) return;
                             param.setObjectExtra(EXTRA_CANVAS_STOCK_SLOP,
                                     Integer.valueOf(original));
-                            if (state.canvasNativeMoveCount < 34) {
-                                param.setObjectExtra(EXTRA_CANVAS_OFFSET_BEFORE,
-                                        getOffset.invoke(param.thisObject));
-                            }
                             slop.setInt(param.thisObject, 1);
-                            if (state.canvasNativeMoveCount++ < 34) {
-                                trace("CANVAS NATIVE BEFORE move="
-                                        + state.canvasNativeMoveCount
-                                        + " finger=" + (e.getRawX() - state.downRawX)
-                                        + "," + (e.getRawY() - state.downRawY)
-                                        + " stockSlop=" + original + " localSlop=1"
-                                        + " offsetY="
-                                        + param.getObjectExtra(EXTRA_CANVAS_OFFSET_BEFORE));
-                            }
-                        } catch (Throwable ex) {
-                            trace("CANVAS NATIVE error before="
-                                    + ex.getClass().getName());
-                        }
+                        } catch (Throwable ignored) { }
                     }
                     @Override protected void afterHookedMethod(MethodHookParam param) {
                         Object arg = param.args == null || param.args.length == 0
@@ -465,14 +402,7 @@ public final class Entry implements IXposedHookLoadPackage {
                                     try {
                                         verticalDrag.setBoolean(param.thisObject, false);
                                         horizontalDrag.setBoolean(param.thisObject, false);
-                                        trace("CANVAS NATIVE END action=" + action
-                                                + " moves=" + state.canvasNativeMoveCount
-                                                + " offsetY=" + getOffset.invoke(param.thisObject)
-                                                + " dragFlagsCleared=true");
-                                    } catch (Throwable ex) {
-                                        trace("CANVAS NATIVE end-reset-error="
-                                                + ex.getClass().getName());
-                                    }
+                                    } catch (Throwable ignored) { }
                                 }
                             }
                         }
@@ -480,61 +410,14 @@ public final class Entry implements IXposedHookLoadPackage {
                         if (!(previous instanceof Integer)) return;
                         try {
                             slop.setInt(param.thisObject, ((Integer)previous).intValue());
-                            State state = CANVAS_NATIVE_TOUCH_STATE.get();
-                            if (state != null && state.canvasNativeMoveCount <= 34) {
-                                trace("CANVAS NATIVE AFTER move="
-                                        + state.canvasNativeMoveCount
-                                        + " offsetY=" + getOffset.invoke(param.thisObject)
-                                        + " offsetBefore="
-                                        + param.getObjectExtra(EXTRA_CANVAS_OFFSET_BEFORE)
-                                        + " slopRestored="
-                                        + slop.getInt(param.thisObject));
-                            }
-                        } catch (Throwable ex) {
-                            trace("CANVAS NATIVE error after="
-                                    + ex.getClass().getName());
-                        }
-                    }
-                });
-                CANVAS_NATIVE_SLOP_HOOKED.put(cls, slop);
-                trace("CANVAS NATIVE installed class=" + cls.getName()
-                        + " field=" + slop.getName()
-                        + " stockSlop=" + stock
-                        + " detector=" + detectors + " flings=" + flings);
-                return true;
-            } catch (Throwable ex) {
-                trace("CANVAS NATIVE candidate-failed=" + cls.getName()
-                        + " reason=" + ex.getClass().getName());
-                return false;
-            }
-        }
-    }
-
-    /** Trace background/foreground transitions without changing Activity state. */
-    private static void installChromiumLifecycleTrace() {
-        final String[] names = new String[] {"onResume", "onPause", "onStop"};
-        for (int i = 0; i < names.length; i++) {
-            final String name = names[i];
-            try {
-                XposedBridge.hookMethod(Activity.class.getDeclaredMethod(name),
-                        new XC_MethodHook() {
-                    @Override protected void afterHookedMethod(MethodHookParam p) {
-                        if (traceContext == null) return;
-                        try {
-                            Activity a = (Activity) p.thisObject;
-                            State st = state(a);
-                            browserTrace("LIFECYCLE " + name
-                                    + " activity=" + a.getClass().getName()
-                                    + " down=" + st.down
-                                    + " g=" + st.chromiumTraceId
-                                    + " browser=" + st.browserMode
-                                    + " native=" + st.browserNativeStarted
-                                    + " wheel=" + st.browserWheelX + "," + st.browserWheelY
-                                    + " bypass=" + st.browserBypass);
                         } catch (Throwable ignored) { }
                     }
                 });
-            } catch (Throwable ignored) { }
+                CANVAS_NATIVE_SLOP_HOOKED.put(cls, slop);
+                return true;
+            } catch (Throwable ex) {
+                return false;
+            }
         }
     }
 
@@ -559,6 +442,61 @@ public final class Entry implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
         }
         return false;
+    }
+
+    /**
+     * Probe for a real Chromium WebView provider without modifying Chromium's
+     * single-finger touch slop. Zeroing that value also cancels taps and long
+     * presses on tiny finger movements: keep its original native tolerance.
+     */
+    private static boolean hasChromiumConfigurationHelper(ClassLoader cl) {
+        if (cl == null) return false;
+        try {
+            Class.forName("org.chromium.ui.gfx.ViewConfigurationHelper", false, cl);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Observe WebView engine creation by capability rather than app identity. */
+    private static void installWebViewProviderHook() {
+        try {
+            Class<?> factory = Class.forName("android.webkit.WebViewFactory");
+            Method getProvider = factory.getDeclaredMethod("getProvider");
+            getProvider.setAccessible(true);
+            XposedBridge.hookMethod(getProvider, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    tryHookWebViewProvider(param.getResult());
+                }
+            });
+        } catch (Throwable ignored) { }
+        // Some Android builds create the provider through another factory path.
+        try {
+            final Class<?> webView = Class.forName("android.webkit.WebView");
+            for (Constructor<?> constructor : webView.getDeclaredConstructors()) {
+                XposedBridge.hookMethod(constructor, new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Field providerField = webView.getDeclaredField("mProvider");
+                            providerField.setAccessible(true);
+                            tryHookWebViewProvider(providerField.get(param.thisObject));
+                        } catch (Throwable ignored) { }
+                    }
+                });
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static void tryHookWebViewProvider(Object provider) {
+        if (provider == null) return;
+        try {
+            ClassLoader loader = provider.getClass().getClassLoader();
+            if (hasChromiumConfigurationHelper(loader)) {
+                installChromiumMinScalingSpanHook(loader);
+                chromiumProcess = true;
+            }
+        } catch (Throwable ignored) { }
     }
 
     private static void installSlopObserverHook() throws Throwable {
@@ -889,28 +827,7 @@ public final class Entry implements IXposedHookLoadPackage {
                         return;
                     }
                     State current = DIRECT_PREFIX_SYNC_STATE.get();
-                    if (current != null && current.traceGesture
-                            && current.traceDetectors++ < 35) {
-                        trace("GD BEFORE listener=" + traceListener(param.thisObject)
-                                + " owner=" + viewName(current.target)
-                                + " " + traceDetectorFields(param.thisObject)
-                                + " target=" + traceScroll(current.target)
-                                + " dx=" + (e.getRawX() - current.downRawX)
-                                + " dy=" + (e.getRawY() - current.downRawY));
-                    }
                     preScrollGestureDetector(param.thisObject, e);
-                }
-                @Override protected void afterHookedMethod(MethodHookParam param) {
-                    MotionEvent e = (MotionEvent)param.args[0];
-                    State current = DIRECT_PREFIX_SYNC_STATE.get();
-                    if (e != null && e.getActionMasked() == MotionEvent.ACTION_MOVE
-                            && current != null && current.traceGesture
-                            && current.traceDetectors <= 35) {
-                        trace("GD AFTER listener=" + traceListener(param.thisObject)
-                                + " " + traceDetectorFields(param.thisObject)
-                                + " scroll=" + traceScroll(current.target)
-                                + " result=" + param.getResult());
-                    }
                 }
             });
         } catch (Throwable ignored) {
@@ -985,12 +902,6 @@ public final class Entry implements IXposedHookLoadPackage {
             }
             Object handled = gdOnScrollMethod.invoke(
                     listener, down, e, Float.valueOf(scrollX), Float.valueOf(scrollY));
-            State activeTrace = DIRECT_PREFIX_SYNC_STATE.get();
-            if (activeTrace != null && activeTrace.traceGesture) {
-                trace("GD manual onScroll listener=" + listener.getClass().getName()
-                        + " dx=" + scrollX + " dy=" + scrollY
-                        + " returned=" + handled);
-            }
             if (handled instanceof Boolean && ((Boolean) handled).booleanValue()) {
                 gdLastFocusXField.setFloat(detector, focusX);
                 gdLastFocusYField.setFloat(detector, focusY);
@@ -1039,11 +950,6 @@ public final class Entry implements IXposedHookLoadPackage {
             if (s.normalLeafRoute == 0) {
                 s.normalLeafRoute = 1;
                 s.normalLeafDetector = detector;
-                if (s.traceGesture) {
-                    trace("LEAF OWNER native-listener=" + listener.getClass().getName()
-                            + " owner=" + viewName(s.normalScrollHost)
-                            + " viewScroll=" + traceScroll(s.normalScrollHost));
-                }
             }
 
             // The framework already calls its listener after the normal slop
@@ -1057,36 +963,21 @@ public final class Entry implements IXposedHookLoadPackage {
             if (slop2 <= 0 || dx * dx + dy * dy > slop2) {
                 // Crossing is a real native onScroll with only the delta since
                 // the previous pre-slop sample (mLastFocus updated below).
-                if (s.traceGesture && s.normalLeafEarlyCount < 30) {
-                    trace("LEAF CROSS native-only dx=" + dx + " dy=" + dy
-                            + " manualTotal=" + s.normalLeafManualScrollX + ","
-                            + s.normalLeafManualScrollY);
-                }
                 return true;
             }
             float deltaX = gdLastFocusXField.getFloat(detector) - fx;
             float deltaY = gdLastFocusYField.getFloat(detector) - fy;
             if (Math.abs(deltaX) < 0.01f && Math.abs(deltaY) < 0.01f) return true;
 
-            Object returned = gdOnScrollMethod.invoke(listener, down, e,
+            gdOnScrollMethod.invoke(listener, down, e,
                     Float.valueOf(deltaX), Float.valueOf(deltaY));
             // The listener may update the canvas while returning false.
             gdLastFocusXField.setFloat(detector, fx);
             gdLastFocusYField.setFloat(detector, fy);
             s.normalLeafManualScrollX += deltaX;
             s.normalLeafManualScrollY += deltaY;
-            s.normalLeafEarlyCount++;
-            if (s.traceGesture && s.normalLeafEarlyCount <= 30) {
-                trace("LEAF EARLY native dx=" + deltaX + " dy=" + deltaY
-                        + " sum=" + s.normalLeafManualScrollX + ","
-                        + s.normalLeafManualScrollY
-                        + " tap=" + gdAlwaysInTapRegionField.getBoolean(detector)
-                        + " result=" + returned
-                        + " view=" + traceScroll(s.normalScrollHost));
-            }
             return true;
         } catch (Throwable ex) {
-            if (s.traceGesture) trace("LEAF EARLY exception=" + ex.getClass().getName());
             return s.normalLeafRoute == 1;
         }
     }
@@ -1112,14 +1003,9 @@ public final class Entry implements IXposedHookLoadPackage {
             if (listener == null || down == null) return;
             gdOnScrollMethod.invoke(listener, down, e,
                     Float.valueOf(-dx), Float.valueOf(-dy));
-            if (s.traceGesture) {
-                trace("LEAF TAP rollback native dx=" + (-dx)
-                        + " dy=" + (-dy));
-            }
             s.normalLeafManualScrollX = 0f;
             s.normalLeafManualScrollY = 0f;
         } catch (Throwable ex) {
-            if (s.traceGesture) trace("LEAF TAP rollback-error=" + ex.getClass().getName());
         }
     }
 
@@ -1174,11 +1060,6 @@ public final class Entry implements IXposedHookLoadPackage {
             gdLastFocusXField.setFloat(detector, focusX);
             gdLastFocusYField.setFloat(detector, focusY);
             s.normalDirectFocusSynced = true;
-            if (s.traceGesture && s.traceDetectors <= 35) {
-                trace("GD SYNC to real focus=" + focusX + "," + focusY
-                        + " owner=" + viewName(s.normalScrollHost)
-                        + " beforeNativeScroll=" + traceScroll(s.normalScrollHost));
-            }
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -1334,9 +1215,7 @@ public final class Entry implements IXposedHookLoadPackage {
                 }
             });
         } catch (Throwable ignored) {
-            // Vendor frameworks may change private field names. Chromium web
-            // content has its own native pinch-prefix path below, and apps whose
-            // framework detector cannot be patched simply retain stock pinch.
+            // Vendor frameworks may change private field names.
         }
     }
 
@@ -1345,21 +1224,20 @@ public final class Entry implements IXposedHookLoadPackage {
         try {
             Class<?> helper = Class.forName(
                     "org.chromium.ui.gfx.ViewConfigurationHelper", false, cl);
-            Method m = helper.getDeclaredMethod("getMinScalingSpan");
-            m.setAccessible(true);
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    // Pinch-only setting. Do not change getTouchSlop(): Chromium
-                    // still needs the stock one-finger slop for native tap,
-                    // long-press and the already-proven wheel-prefix hand-off.
-                    param.setResult(Float.valueOf(0f));
-                }
-            });
+            synchronized (NATIVE_SPAN_HOOKED) {
+                if (NATIVE_SPAN_HOOKED.contains(helper)) return;
+                Method m = helper.getDeclaredMethod("getMinScalingSpan");
+                m.setAccessible(true);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        param.setResult(Float.valueOf(0f));
+                    }
+                });
+                NATIVE_SPAN_HOOKED.add(helper);
+                nativeSpanHookInstalled = true;
+            }
         } catch (Throwable ignored) {
-            // Forks may relocate or inline the helper. The per-MOVE synthetic
-            // prefix still works; only the native hand-off may wait for its own
-            // minimum span on such builds.
+            // Custom Chromium builds may not expose this helper.
         }
     }
 
@@ -1512,7 +1390,11 @@ public final class Entry implements IXposedHookLoadPackage {
                 // native scale stream with scale factor 1; all later ratios remain
                 // exact because K*S2 / K*S1 == S2/S1. This avoids the enormous
                 // coordinate discontinuity caused by the older fixed 64x gain.
-                if (s.browserMode && actual != null && actual.getPointerCount() == 2
+                // Chromium now keeps stock native touch slop to preserve taps;
+                // the existing native-span acceleration remains conditional
+                // on the touched web-content surface, not on app/package IDs.
+                if (s.browserMode && actual != null
+                        && actual.getPointerCount() == 2
                         && actual.getActionMasked() == MotionEvent.ACTION_MOVE) {
                     MotionEvent amplified = biasChromiumPinchMove(s, actual);
                     if (amplified != null) {
@@ -1557,7 +1439,9 @@ public final class Entry implements IXposedHookLoadPackage {
                     if (s.down && s.browserMode && isBrowserTextEditor(s.browserContent)) {
                         s.browserEditableGuard = true;
                     }
-                    if (s.down && s.browserMode) scheduleEditableRechecks(s);
+                    if (s.down && s.browserMode) {
+                        scheduleEditableRechecks(s);
+                    }
                     if (s.down && s.composeHost != null) {
                         // Do not traverse Compose accessibility/semantics here.
                         // The real DOWN has already armed Compose's long-press timer;
@@ -1570,79 +1454,20 @@ public final class Entry implements IXposedHookLoadPackage {
                     }
                 }
                 finishDeferredCustomWheelPrefix(a, actual, state(a));
-                State debugState = state(a);
-                // Trace the *real* dispatch result, after Chromium has seen
-                // the event, and before UP/CANCEL cleanup clears all flags.
-                if (actual != null && debugState.chromiumTrace) {
-                    int ca = actual.getActionMasked();
-                    int cm = debugState.chromiumTraceMove;
-                    boolean changed = debugState.chromiumTraceOldNative
-                                    != debugState.browserNativeStarted
-                            || debugState.chromiumTraceOldEditor
-                                    != debugState.browserEditableGuard
-                            || debugState.chromiumTraceOldBypass
-                                    != debugState.browserBypass;
-                    if (ca != MotionEvent.ACTION_MOVE || cm <= 48 || cm % 12 == 0 || changed) {
-                        browserTrace("AFTER g=" + debugState.chromiumTraceId
-                                + " action=" + ca + " move=" + cm
-                                + " finger=" + (actual.getRawX() - debugState.downRawX)
-                                + "," + (actual.getRawY() - debugState.downRawY)
-                                + " native=" + debugState.browserNativeStarted
-                                + " editor=" + debugState.browserEditableGuard
-                                + " bypass=" + debugState.browserBypass
-                                + " wheel=" + debugState.browserWheelX + ","
-                                + debugState.browserWheelY
-                                + " content=" + traceScroll(debugState.browserContent)
-                                + " target=" + traceScroll(debugState.target)
-                                + " dispatched=" + param.getResult());
-                    }
-                    debugState.chromiumTraceOldNative = debugState.browserNativeStarted;
-                    debugState.chromiumTraceOldEditor = debugState.browserEditableGuard;
-                    debugState.chromiumTraceOldBypass = debugState.browserBypass;
-                }
+                State afterState = state(a);
                 if (actual != null && actual.getActionMasked() == MotionEvent.ACTION_MOVE
-                        && debugState.down && !debugState.normalBypass
-                        && !debugState.multiTouch && !debugState.browserMode
-                        && debugState.normalRollbackDirectPrefix
-                        && debugState.normalScrollHost != null
-                        && debugState.normalLeafRoute == 0) {
+                        && afterState.down && !afterState.normalBypass
+                        && !afterState.multiTouch && !afterState.browserMode
+                        && afterState.normalRollbackDirectPrefix
+                        && afterState.normalScrollHost != null
+                        && afterState.normalLeafRoute == 0) {
                     // No owner GestureDetector was seen during the first real
                     // MOVE. Keep the original direct-prefix fallback for views
                     // that genuinely lack a framework gesture listener.
-                    debugState.normalLeafRoute = 2;
-                    applyNormalDirectVector(debugState,
-                            actual.getRawX() - debugState.downRawX,
-                            actual.getRawY() - debugState.downRawY);
-                    if (debugState.traceGesture) {
-                        trace("LEAF OWNER fallback=view-scroll no-framework-detector");
-                    }
-                }
-                if (actual != null && debugState.traceGesture) {
-                    int act = actual.getActionMasked();
-                    if (act == MotionEvent.ACTION_MOVE && debugState.traceMoves <= 26) {
-                        trace("ACT AFTER MOVE dx=" + (actual.getRawX() - debugState.downRawX)
-                                + " dy=" + (actual.getRawY() - debugState.downRawY)
-                                + " target=" + traceScroll(debugState.target)
-                                + " scrollHost=" + traceScroll(debugState.normalScrollHost)
-                                + " focusSynced=" + debugState.normalDirectFocusSynced
-                                + " native=" + debugState.normalNativeStarted
-                                + " browser=" + debugState.browserMode
-                                + " wheel=" + debugState.browserWheelX + ","
-                                + debugState.browserWheelY + " wheelCount="
-                                + debugState.traceWheelCount);
-                    } else if (act == MotionEvent.ACTION_UP
-                            || act == MotionEvent.ACTION_CANCEL) {
-                        trace("ACT END action=" + act + " moved="
-                                + (actual.getRawX() - debugState.downRawX) + ","
-                                + (actual.getRawY() - debugState.downRawY)
-                                + " browser=" + debugState.browserMode
-                                + " clickWithinSlop=" +
-                                (Math.pow(actual.getRawX()-debugState.downRawX, 2)
-                                + Math.pow(actual.getRawY()-debugState.downRawY, 2)
-                                <= debugState.radiusPx*debugState.radiusPx)
-                                + " content=" + traceScroll(debugState.browserContent)
-                                + " target=" + traceScroll(debugState.target));
-                    }
+                    afterState.normalLeafRoute = 2;
+                    applyNormalDirectVector(afterState,
+                            actual.getRawX() - afterState.downRawX,
+                            actual.getRawY() - afterState.downRawY);
                 }
                 state(a).normalDirectCrossing = false;
                 onAfter(a, actual);
@@ -1667,15 +1492,6 @@ public final class Entry implements IXposedHookLoadPackage {
         State s = state(a);
 
         if (action == MotionEvent.ACTION_DOWN) {
-            if (s.down && s.chromiumTrace) {
-                // Missing UP/CANCEL or an interrupted touch stream.
-                browserTrace("STALE DOWN g=" + s.chromiumTraceId
-                        + " previousDown=" + s.downTime
-                        + " native=" + s.browserNativeStarted
-                        + " editor=" + s.browserEditableGuard
-                        + " bypass=" + s.browserBypass
-                        + " wheel=" + s.browserWheelX + "," + s.browserWheelY);
-            }
             resetForDown(s);
             s.down = true;
             s.downRawX = e.getRawX();
@@ -1710,39 +1526,14 @@ public final class Entry implements IXposedHookLoadPackage {
                 }
             }
             s.browserContent = findNativeWebContentSurface(s.target);
-            s.browserMode = s.browserContent != null;
-            traceContext = a.getApplicationContext();
-            if (traceContext == null) traceContext = a;
-            // Inspect touches capable of native Chromium rendering or custom
-            // scrolling; avoids high-volume traces for unrelated UI controls.
-            s.traceGesture = s.browserMode || chromiumProcess || (
-                    s.target != null && !(s.target instanceof ViewGroup)
-                    && (canScrollEitherVertical(s.target)
-                        || canScrollEitherHorizontal(s.target)));
-            s.chromiumTrace = chromiumProcess || s.browserMode;
-            if (s.chromiumTrace) {
-                s.chromiumTraceId = chromiumGestureId.incrementAndGet();
-                s.chromiumTraceMove = 0;
-                s.chromiumTraceWheel = 0;
-                s.chromiumTraceOldNative = false;
-                s.chromiumTraceOldEditor = false;
-                s.chromiumTraceOldBypass = false;
-                browserTrace("DOWN g=" + s.chromiumTraceId
-                        + " activity=" + a.getClass().getName()
-                        + " target=" + viewName(s.target)
-                        + " parents=" + traceParents(s.target)
-                        + " content=" + viewName(s.browserContent)
-                        + " browserMode=" + s.browserMode
-                        + " radius=" + s.radiusPx
-                        + " pointer=" + e.getPointerCount()
-                        + " source=" + e.getSource()
-                        + " raw=" + s.downRawX + "," + s.downRawY
-                        + " downTime=" + s.downTime);
+            if (s.browserContent == null && chromiumProcess) {
+                // Full-screen overlays may conceal the underlying web surface.
+                // Search only for structurally recognizable native web content;
+                // ignore toolbars and ordinary Android scrolling containers.
+                s.browserContent = findNativeWebContentAtPoint(
+                        decor, s.downRawX, s.downRawY);
             }
-            s.canvasNativeMoveCount = 0;
-            s.traceMoves = 0;
-            s.traceDetectors = 0;
-            s.traceWheelCount = 0;
+            s.browserMode = s.browserContent != null;
 
             // Web content keeps the proven Chromium path. For every other UI
             // pre-identify standard scroll containers already on DOWN, before
@@ -1785,9 +1576,6 @@ public final class Entry implements IXposedHookLoadPackage {
                             // framework onScroll injection in this gesture.
                             s.canvasNativeImmediate = true;
                             s.normalBypass = true;
-                            trace("CANVAS NATIVE active target="
-                                    + viewName(leafDirect)
-                                    + " mode=onTouchEvent only");
                         } else if (leafDirect != null) {
                             s.normalScrollHost = leafDirect;
                             s.normalRollbackDirectPrefix = true;
@@ -1825,59 +1613,12 @@ public final class Entry implements IXposedHookLoadPackage {
                     }
                 }
             }
-            if (s.traceGesture) {
-                trace("ACT DOWN activity=" + a.getClass().getName()
-                        + " target=" + viewName(s.target)
-                        + " parents=" + traceParents(s.target)
-                        + " browserContent=" + viewName(s.browserContent)
-                        + " directHost=" + viewName(s.normalScrollHost)
-                        + " wheelHost=" + viewName(s.normalWheelHost)
-                        + " pager=" + viewName(s.normalPagerHost)
-                        + " compose=" + viewName(s.composeHost)
-                        + " radius=" + s.radiusPx
-                        + " directPrefix=" + s.normalRollbackDirectPrefix
-                        + " targetScroll=" + traceScroll(s.target));
-            }
             return;
         }
 
-        if (!s.down) {
-            if (chromiumProcess && action != MotionEvent.ACTION_MOVE) {
-                browserTrace("ORPHAN action=" + action + " activity="
-                        + a.getClass().getName() + " down=false");
-            }
-            return;
-        }
+        if (!s.down) return;
 
-        if (s.chromiumTrace) {
-            if (action == MotionEvent.ACTION_MOVE) s.chromiumTraceMove++;
-            int m = s.chromiumTraceMove;
-            if (action != MotionEvent.ACTION_MOVE || m <= 48 || m % 12 == 0) {
-                browserTrace("BEFORE g=" + s.chromiumTraceId
-                        + " action=" + action + " move=" + m
-                        + " dx=" + (e.getRawX() - s.downRawX)
-                        + " dy=" + (e.getRawY() - s.downRawY)
-                        + " history=" + e.getHistorySize()
-                        + " pointers=" + e.getPointerCount()
-                        + " native=" + s.browserNativeStarted
-                        + " editor=" + s.browserEditableGuard
-                        + " bypass=" + s.browserBypass
-                        + " wheel=" + s.browserWheelX + "," + s.browserWheelY);
-            }
-        }
 
-        if (s.traceGesture && e.getActionMasked() == MotionEvent.ACTION_MOVE
-                && s.traceMoves++ < 26) {
-            trace("ACT BEFORE MOVE dx=" + (e.getRawX() - s.downRawX)
-                    + " dy=" + (e.getRawY() - s.downRawY)
-                    + " scrollHost=" + viewName(s.normalScrollHost)
-                    + " directPrefix=" + s.normalRollbackDirectPrefix
-                    + " native=" + s.normalNativeStarted
-                    + " browser=" + s.browserMode
-                    + " browserEditor=" + s.browserEditableGuard
-                    + " browserWheel=" + s.browserWheelX + "," + s.browserWheelY
-                    + " target=" + traceScroll(s.target));
-        }
         if (s.browserMode) {
             handleBrowserBefore(a, e, param, s);
             return;
@@ -2108,7 +1849,8 @@ public final class Entry implements IXposedHookLoadPackage {
         // synthetic PINCH_BEGIN/BY/END events here; those were visually committed
         // only when the gesture ended on some Chromium builds.
         if (action == MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() > 1) {
-            if (action == MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount() == 2) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN
+                    && e.getPointerCount() == 2) {
                 beginBrowserPinchTracking(s, e);
             }
             s.multiTouch = true;
@@ -2189,11 +1931,6 @@ public final class Entry implements IXposedHookLoadPackage {
                 // synthetic wheel on UP, which previously caused stale scroll
                 // state and broken click handling on some Chromium builds.
                 if (s.browserWheelX != 0f || s.browserWheelY != 0f) {
-                    trace("BROWSER TAP ROLLBACK wheel=" + s.browserWheelX + ","
-                            + s.browserWheelY);
-                    if (s.chromiumTrace) browserTrace("TAP ROLLBACK g="
-                            + s.chromiumTraceId + " wheel="
-                            + s.browserWheelX + "," + s.browserWheelY);
                     applyBrowserWheelVector(a, s, e, 0f, 0f);
                 }
                 return;
@@ -2215,11 +1952,6 @@ public final class Entry implements IXposedHookLoadPackage {
         if (action == MotionEvent.ACTION_CANCEL) {
             if (!s.browserNativeStarted && !s.browserEditableGuard
                     && (s.browserWheelX != 0f || s.browserWheelY != 0f)) {
-                trace("BROWSER CANCEL ROLLBACK wheel=" + s.browserWheelX
-                        + "," + s.browserWheelY);
-                if (s.chromiumTrace) browserTrace("CANCEL ROLLBACK g="
-                        + s.chromiumTraceId + " wheel="
-                        + s.browserWheelX + "," + s.browserWheelY);
                 applyBrowserWheelVector(a, s, e, 0f, 0f);
             }
         }
@@ -2340,7 +2072,6 @@ public final class Entry implements IXposedHookLoadPackage {
         s.normalNativeStarted = false;
         s.normalBypass = false;
         s.canvasNativeImmediate = false;
-        s.canvasNativeMoveCount = 0;
         s.normalScrollHost = null;
         s.normalAppliedX = 0;
         s.normalAppliedY = 0;
@@ -2349,7 +2080,6 @@ public final class Entry implements IXposedHookLoadPackage {
         s.normalLeafDetector = null;
         s.normalLeafManualScrollX = 0f;
         s.normalLeafManualScrollY = 0f;
-        s.normalLeafEarlyCount = 0;
         s.normalDirectFocusSynced = false;
         s.normalDirectCrossing = false;
         s.normalStartScrollX = 0;
@@ -2400,7 +2130,6 @@ public final class Entry implements IXposedHookLoadPackage {
         s.normalNativeStarted = false;
         s.normalBypass = false;
         s.canvasNativeImmediate = false;
-        s.canvasNativeMoveCount = 0;
         s.normalScrollHost = null;
         s.normalAppliedX = 0;
         s.normalAppliedY = 0;
@@ -2409,7 +2138,6 @@ public final class Entry implements IXposedHookLoadPackage {
         s.normalLeafDetector = null;
         s.normalLeafManualScrollX = 0f;
         s.normalLeafManualScrollY = 0f;
-        s.normalLeafEarlyCount = 0;
         s.normalDirectFocusSynced = false;
         s.normalDirectCrossing = false;
         s.normalStartScrollX = 0;
@@ -3299,6 +3027,40 @@ public final class Entry implements IXposedHookLoadPackage {
         return best;
     }
 
+    /**
+     * Find a structurally recognizable native web-content View even when a
+     * full-screen overlay is hit first. This never tests a vendor package name
+     * or an obfuscated browser class name. The search is restricted to processes
+     * in which a Chromium engine has actually been detected.
+     */
+    private static View findNativeWebContentAtPoint(
+            View root, float rawX, float rawY) {
+        if (root == null || root.getVisibility() != View.VISIBLE
+                || !contains(root, rawX, rawY)) return null;
+        if (root instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) root;
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                View match = findNativeWebContentAtPoint(
+                        group.getChildAt(i), rawX, rawY);
+                if (match != null) return match;
+            }
+        }
+        return isNativeWebContentClass(root.getClass()) ? root : null;
+    }
+
+    private static boolean isNativeWebContentClass(Class<?> c) {
+        if (c == null) return false;
+        if (hasNativeWebContentShape(c)) return true;
+        // Android WebView is implemented by a separately loaded Chromium
+        // provider on many devices; its Java surface does not need to expose
+        // the five native ContentView shape methods itself.
+        while (c != null) {
+            if ("android.webkit.WebView".equals(c.getName())) return true;
+            c = c.getSuperclass();
+        }
+        return false;
+    }
+
     private static boolean isSafeDirectScrollHostClass(Class<?> start) {
         if (start == null) return false;
         if (isKnownScrollContainerClass(start)) return true;
@@ -3417,28 +3179,10 @@ public final class Entry implements IXposedHookLoadPackage {
         float incX = wantedX - s.browserWheelX;
         float incY = wantedY - s.browserWheelY;
         if (Math.abs(incX) < 0.0001f && Math.abs(incY) < 0.0001f) return;
-        boolean wheelApplied = sendWheelPreScroll(a, s.browserContent, touch, incX, incY);
-        if (s.chromiumTrace) {
-            int wc = ++s.chromiumTraceWheel;
-            if (wc <= 64 || wc % 12 == 0 || !wheelApplied) {
-                browserTrace("WHEEL g=" + s.chromiumTraceId
-                        + " n=" + wc + " inc=" + incX + "," + incY
-                        + " wanted=" + wantedX + "," + wantedY
-                        + " previous=" + s.browserWheelX + "," + s.browserWheelY
-                        + " accepted=" + wheelApplied
-                        + " editor=" + s.browserEditableGuard
-                        + " native=" + s.browserNativeStarted
-                        + " content=" + traceScroll(s.browserContent));
-            }
-        }
-        if (s.traceGesture && s.traceWheelCount++ < 32) {
-            trace("BROWSER WHEEL delta=" + incX + "," + incY
-                    + " wanted=" + wantedX + "," + wantedY
-                    + " accepted=" + wheelApplied
-                    + " editor=" + s.browserEditableGuard
-                    + " native=" + s.browserNativeStarted
-                    + " scroll=" + traceScroll(s.browserContent));
-        }
+        // Mouse HSCROLL's positive axis moves content opposite to finger drag.
+        // Chromium uses the same convention regardless of browser package.
+        boolean wheelApplied = sendWheelPreScroll(a, s.browserContent, touch, incX, incY,
+                true);
         if (wheelApplied) {
             s.browserWheelX = wantedX;
             s.browserWheelY = wantedY;
@@ -3447,6 +3191,12 @@ public final class Entry implements IXposedHookLoadPackage {
 
     private static boolean sendWheelPreScroll(
             Activity a, View host, MotionEvent touch, float pixelDx, float pixelDy) {
+        return sendWheelPreScroll(a, host, touch, pixelDx, pixelDy, false);
+    }
+
+    private static boolean sendWheelPreScroll(
+            Activity a, View host, MotionEvent touch, float pixelDx, float pixelDy,
+            boolean invertHorizontal) {
         if (host == null) return false;
         MotionEvent wheel = null;
         try {
@@ -3463,7 +3213,7 @@ public final class Entry implements IXposedHookLoadPackage {
             MotionEvent.PointerCoords pc = new MotionEvent.PointerCoords();
             pc.x = touch.getRawX() - loc[0];
             pc.y = touch.getRawY() - loc[1];
-            pc.setAxisValue(10, pixelDx / fx); // AXIS_HSCROLL
+            pc.setAxisValue(10, (invertHorizontal ? -pixelDx : pixelDx) / fx); // AXIS_HSCROLL
             pc.setAxisValue(9, pixelDy / fy);  // AXIS_VSCROLL
             MotionEvent.PointerProperties[] pps = new MotionEvent.PointerProperties[] { pp };
             MotionEvent.PointerCoords[] pcs = new MotionEvent.PointerCoords[] { pc };
@@ -3529,8 +3279,6 @@ public final class Entry implements IXposedHookLoadPackage {
                 ViewGroup overlay = (ViewGroup) candidate;
                 if (isChromiumNavigationBubbleWrapper(overlay)) {
                     if (!isStaleNavigationAge(age, CHROMIUM_NAV_STALE_AFTER_MS)) {
-                        browserTrace("NAV OVERLAY OBSERVED ageMs=" + age
-                                + " action=wait-for-normal-animation");
                         return hit;
                     }
                     ViewParent ownerParent = overlay.getParent();
@@ -3541,12 +3289,10 @@ public final class Entry implements IXposedHookLoadPackage {
                     if (!(owner instanceof android.widget.FrameLayout)
                             || owner.getChildCount() != 1 || owner.getChildAt(0) != overlay
                             || owner.getVisibility() != View.VISIBLE) {
-                        browserTrace("NAV OVERLAY SKIP reason=unexpected-owner ageMs=" + age);
                         return hit;
                     }
                     if (isUnfinishedViewAnimation(overlay)
                             || isUnfinishedViewAnimation(overlay.getChildAt(0))) {
-                        browserTrace("NAV OVERLAY SKIP reason=animation-running ageMs=" + age);
                         return hit;
                     }
                     View beneath = null;
@@ -3554,15 +3300,12 @@ public final class Entry implements IXposedHookLoadPackage {
                         owner.setVisibility(View.GONE);
                         beneath = findDeepest(decor, down.getRawX(), down.getRawY());
                     } catch (Throwable error) {
-                        browserTrace("NAV OVERLAY SKIP reason=probe-error");
                         return hit;
                     } finally {
                         // Probe must not leave the native overlay hidden.
                         try { owner.setVisibility(View.VISIBLE); } catch (Throwable ignored) {}
                     }
                     if (beneath == null || findNativeWebContentSurface(beneath) == null) {
-                        browserTrace("NAV OVERLAY SKIP reason=no-native-content ageMs=" + age
-                                + " under=" + viewName(beneath));
                         return hit;
                     }
                     // Exact normal Kiwi cleanup operation (lg0 removes rs1).
@@ -3570,20 +3313,12 @@ public final class Entry implements IXposedHookLoadPackage {
                     try {
                         owner.removeView(overlay);
                     } catch (Throwable error) {
-                        browserTrace("NAV OVERLAY SKIP reason=cleanup-error");
                         return hit;
                     }
                     View restored = findDeepest(decor, down.getRawX(), down.getRawY());
                     if (restored != null && findNativeWebContentSurface(restored) != null) {
-                        browserTrace("NAV OVERLAY RECOVER ageMs=" + age
-                                + " wrapper=" + viewName(overlay)
-                                + " owner=" + viewName(owner)
-                                + " hit=" + viewName(restored)
-                                + " removed=true");
                         return restored;
                     }
-                    browserTrace("NAV OVERLAY RECOVER removed=true underlying="
-                            + viewName(restored) + " browser=false");
                     return restored != null ? restored : hit;
                 }
             }
@@ -3710,140 +3445,6 @@ public final class Entry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             return false;
         }
-    }
-    /**
-     * Each scoped process writes a standalone TXT in its own external-files
-     * folder: Android/data/<application package>/files/ZeroDeadZone-trace.txt.
-     * Using a worker prevents file I/O on the touch-dispatch UI thread.
-     * The first log line truncates any previous session's file.
-     */
-    private static void trace(final String message) {
-        if (message == null || traceContext == null) return;
-        final int sequence = traceLines.getAndIncrement();
-        if (sequence >= TRACE_LIMIT) return;
-        final String pkg = tracePackage;
-        final String proc = traceProcess;
-        final Context ctx = traceContext;
-        try {
-            traceWriter.execute(new Runnable() {
-                @Override public void run() {
-                    try {
-                        File dir = ctx.getExternalFilesDir(null);
-                        if (dir == null) dir = ctx.getFilesDir();
-                        if (dir == null) return;
-                        if (!dir.exists() && !dir.mkdirs()) return;
-                        File f = new File(dir, "ZeroDeadZone-trace.txt");
-                        FileWriter w = new FileWriter(f, !traceFirst);
-                        try {
-                            if (traceFirst) {
-                                w.write("ZeroDeadZone 1.0 direct-scroll diagnostic\n");
-                                w.write("package=" + pkg + " process=" + proc + "\n");
-                                w.write("path=" + f.getAbsolutePath() + "\n");
-                                w.write("start_ms=" + System.currentTimeMillis() + "\n");
-                                traceFirst = false;
-                            }
-                            w.write(sequence + " t=" + System.currentTimeMillis()
-                                    + " " + message + "\n");
-                        } finally { w.close(); }
-                    } catch (Throwable ignored) {
-                        // No crash if a vendor ROM forbids external app files.
-                    }
-                }
-            });
-        } catch (Throwable ignored) {
-        }
-    }
-
-    /**
-     * Dedicated rolling Chromium diagnostic, independent of TRACE_LIMIT.
-     * Last five MiB plus the preceding five MiB are retained as TXT files.
-     * The existing single writer thread serializes events and keeps all disk
-     * operations away from Activity.dispatchTouchEvent and gesture callbacks.
-     */
-    private static void browserTrace(final String message) {
-        if (message == null || traceContext == null) return;
-        final int number = chromiumTraceLines.getAndIncrement();
-        final long eventTime = System.currentTimeMillis();
-        final Context ctx = traceContext;
-        final String pkg = tracePackage;
-        final String proc = traceProcess;
-        try {
-            traceWriter.execute(new Runnable() {
-                @Override public void run() {
-                    try {
-                        File dir = ctx.getExternalFilesDir(null);
-                        if (dir == null) dir = ctx.getFilesDir();
-                        if (dir == null || (!dir.exists() && !dir.mkdirs())) return;
-                        File current = new File(dir, "ZeroDeadZone-chromium-trace.txt");
-                        if (current.length() >= CHROMIUM_TRACE_MAX_BYTES) {
-                            File old = new File(dir,
-                                    "ZeroDeadZone-chromium-trace-previous.txt");
-                            if (old.exists()) old.delete();
-                            if (!current.renameTo(old)) current.delete();
-                        }
-                        boolean newFile = !current.exists() || current.length() == 0L;
-                        FileWriter w = new FileWriter(current, true);
-                        try {
-                            if (newFile) {
-                                w.write("ZeroDeadZone 1.0 Chromium rolling diagnostic\n");
-                                w.write("package=" + pkg + " process=" + proc + "\n");
-                                w.write("path=" + current.getAbsolutePath() + "\n");
-                                w.write("start_ms=" + eventTime + "\n");
-                                w.write("NOTE: native touch pipeline unchanged; "
-                                        + "event values only; no URL or page text\n");
-                            }
-                            w.write(number + " t=" + eventTime + " " + message + "\n");
-                        } finally { w.close(); }
-                    } catch (Throwable ignored) {
-                        // Never terminate the process on vendor file-I/O failure.
-                    }
-                }
-            });
-        } catch (Throwable ignored) { }
-    }
-
-    private static String viewName(View v) {
-        try { return v == null ? "null" : v.getClass().getName(); }
-        catch (Throwable ignored) { return "?"; }
-    }
-
-    private static String traceScroll(View v) {
-        if (v == null) return "na";
-        try { return v.getScrollX() + "," + v.getScrollY()
-                + " translation=" + v.getTranslationX() + "," + v.getTranslationY(); }
-        catch (Throwable ignored) { return "error"; }
-    }
-
-    private static String traceParents(View v) {
-        StringBuilder b = new StringBuilder();
-        int depth = 0;
-        while (v != null && depth++ < 6) {
-            if (b.length() > 0) b.append(" -> ");
-            b.append(viewName(v));
-            try { ViewParent p = v.getParent(); v = p instanceof View ? (View)p : null; }
-            catch (Throwable ignored) { break; }
-        }
-        return b.toString();
-    }
-
-    private static String traceListener(Object detector) {
-        try {
-            Object listener = gdListenerField == null ? null : gdListenerField.get(detector);
-            return listener == null ? "null" : listener.getClass().getName();
-        } catch (Throwable ignored) { return "error"; }
-    }
-
-    private static String traceDetectorFields(Object detector) {
-        try {
-            return "slop2=" + (gdTouchSlopSquareField == null ? "na"
-                        : gdTouchSlopSquareField.getInt(detector))
-                    + " tap=" + (gdAlwaysInTapRegionField == null ? "na"
-                        : gdAlwaysInTapRegionField.getBoolean(detector))
-                    + " focus=" + (gdLastFocusXField == null ? "na"
-                        : gdLastFocusXField.getFloat(detector)) + ","
-                    + (gdLastFocusYField == null ? "na"
-                        : gdLastFocusYField.getFloat(detector));
-        } catch (Throwable ignored) { return "error"; }
     }
 
 }
