@@ -1,4 +1,7 @@
 import android.content.Context;
+import android.app.Activity;
+import android.view.ViewGroup;
+import android.view.Window;
 import android.view.View;
 import android.view.MotionEvent;
 import de.robv.android.xposed.XC_MethodHook;
@@ -101,6 +104,39 @@ public class NativeCanvasHookHarness {
         assertTrue(view.T==8,"pinch bypass keeps stock slop");
         try {after.invoke(hook,p);}catch(InvocationTargetException e){throw new RuntimeException(e.getCause());}
         thread.remove();
-        System.out.println("PASS: capability detection, native 1px scroll, 2-MOVE continuity, slop restoration, tap state cleanup, pinch bypass");
+
+        // Regression: a Mathlab-style equation canvas can scroll with its
+        // own getOffsetY()/setOffsetY() even while View.canScrollVertically()
+        // and canScrollHorizontally() both return false. The old discovery
+        // route rejected it before installNativeCanvasImmediateTouch() ran.
+        final FakeCanvas equations = new FakeCanvas(new Context());
+        assertTrue(!equations.canScrollVertically(1)
+                && !equations.canScrollVertically(-1), "native canvas reports no View scrolling");
+        Method legacy = Entry.class.getDeclaredMethod("findCustomLeafDirectScrollHost",View.class);
+        legacy.setAccessible(true);
+        assertTrue(legacy.invoke(null,equations)==null, "old View.canScroll gate rejects canvas");
+        final ViewGroup decor = new ViewGroup(new Context());
+        decor.addView(equations);
+        Activity activity = new Activity() {
+            private final Window window = new Window() {
+                @Override public View getDecorView() {return decor;}
+            };
+            @Override public Window getWindow() {return window;}
+        };
+        Object gestureState = ctor.newInstance();
+        XC_MethodHook.MethodHookParam activityParam = new XC_MethodHook.MethodHookParam();
+        activityParam.thisObject = activity;
+        Method onBefore = Entry.class.getDeclaredMethod("onBefore", Activity.class,
+                MotionEvent.class, XC_MethodHook.MethodHookParam.class, stateClass);
+        onBefore.setAccessible(true);
+        MotionEvent inputDown = new MotionEvent(MotionEvent.ACTION_DOWN,200f,200f,75L,75L);
+        onBefore.invoke(null,activity,inputDown,activityParam,gestureState);
+        assertTrue(field(stateClass,"canvasNativeImmediate").getBoolean(gestureState),
+                "DOWN routing selects Mathlab-style native canvas without canScroll*");
+        assertTrue(field(stateClass,"normalBypass").getBoolean(gestureState),
+                "DOWN routing bypasses generic wheel and direct prefixes");
+        assertTrue(field(stateClass,"target").get(gestureState)==equations,
+                "native touch owner is the equation canvas");
+        System.out.println("PASS: native 1px scroll, stock slop restored, taps/pinch, routing with canScroll*=false");
     }
 }

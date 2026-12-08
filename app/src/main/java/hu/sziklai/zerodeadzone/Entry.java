@@ -7,6 +7,7 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.widget.AbsListView;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -19,7 +20,7 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * ZeroDeadZone v1.1 (tap/long-press tolerance regression test).
+ * ZeroDeadZone v1.2.
  *
  * Package-independent capability architecture:
  *
@@ -45,6 +46,39 @@ public final class Entry implements IXposedHookLoadPackage {
     private static final String EXTRA_ACTUAL = "zdd32_actual";
     private static final String EXTRA_DISPATCH_PINCH = "zdd100_dispatch_pinch";
     private static final float CHROMIUM_PINCH_CROSS_EPS_PX = 1.0f;
+    private static final long[] EDITABLE_RECHECK_DELAYS_MS =
+            {0L, 16L, 48L, 96L, 180L, 320L};
+
+    // Per-UI-thread scratch buffers; MotionEvent.obtain copies these pointers.
+    private static final ThreadLocal<int[]> SCREEN_LOCATION = new ThreadLocal<int[]>();
+    private static final ThreadLocal<WheelScratch> WHEEL_SCRATCH =
+            new ThreadLocal<WheelScratch>();
+
+    private static final class WheelScratch {
+        final MotionEvent.PointerProperties property = new MotionEvent.PointerProperties();
+        final MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        final MotionEvent.PointerProperties[] properties = {property};
+        final MotionEvent.PointerCoords[] coords = {coord};
+        WheelScratch() { property.id = 0; }
+    }
+
+    private static int[] screenLocationBuffer() {
+        int[] loc = SCREEN_LOCATION.get();
+        if (loc == null) {
+            loc = new int[2];
+            SCREEN_LOCATION.set(loc);
+        }
+        return loc;
+    }
+
+    private static WheelScratch wheelScratch() {
+        WheelScratch scratch = WHEEL_SCRATCH.get();
+        if (scratch == null) {
+            scratch = new WheelScratch();
+            WHEEL_SCRATCH.set(scratch);
+        }
+        return scratch;
+    }
     // Allow the browser's legitimate navigation-bubble exit animation to finish.
     // A later DOWN cannot legitimately be owned by the old swipe overlay.
     private static final long CHROMIUM_NAV_STALE_AFTER_MS = 350L;
@@ -53,6 +87,12 @@ public final class Entry implements IXposedHookLoadPackage {
             new WeakHashMap<View, State>();
     private static final WeakHashMap<Class<?>, Boolean> CUSTOM_INTERCEPT_HOOKED =
             new WeakHashMap<Class<?>, Boolean>();
+    // Learn a pager's concrete host/page *types* from a verified, overlapping
+    // translated-page layout. Navigation can temporarily recycle a second page
+    // or reset translations; a subsequent DOWN should still find the same
+    // page owner. This is learned at runtime, never from an app/package name.
+    private static final WeakHashMap<Class<?>, Class<?>> LEARNED_LAYERED_PAGERS =
+            new WeakHashMap<Class<?>, Class<?>>();
     private static final ThreadLocal<Boolean> COMPOSE_DISCOVERY_GUARD =
             new ThreadLocal<Boolean>();
 
@@ -107,6 +147,11 @@ public final class Entry implements IXposedHookLoadPackage {
     // target class name is used in this capability check.
     private static final WeakHashMap<Class<?>, Field> CANVAS_NATIVE_SLOP_HOOKED =
             new WeakHashMap<Class<?>, Field>();
+    // A class missing the required methods/drag flags cannot become eligible
+    // in a later gesture. Cache that static rejection: do not throw the same
+    // reflective lookup exception on every tap of an unrelated leaf View.
+    private static final WeakHashMap<Class<?>, Boolean> CANVAS_NATIVE_SHAPE_REJECTED =
+            new WeakHashMap<Class<?>, Boolean>();
     private static final ThreadLocal<State> CANVAS_NATIVE_TOUCH_STATE =
             new ThreadLocal<State>();
     private static final String EXTRA_CANVAS_STOCK_SLOP = "zdd_canvas_stock_slop";
@@ -207,6 +252,9 @@ public final class Entry implements IXposedHookLoadPackage {
         // Modern PagedView resets mLastMotion at native drag recognition;
         // its prefix must retain the entire DOWN-to-crossing displacement.
         boolean normalPagerFullCrossing;
+        // Preview for non-reporting, overlapping-page custom ViewGroups.
+        // This is a drawing offset only: touch dispatch and tap slop stay native.
+        boolean layeredPagerPrefix;
 
         // Compose is a single AndroidComposeView at the View layer.  Its
         // canScroll* methods are semantics-aware, while View.scrollBy() would
@@ -233,6 +281,9 @@ public final class Entry implements IXposedHookLoadPackage {
         boolean browserNativeStarted;
         boolean browserBypass;
         View browserContent;
+        // Cache the method, not its live editable-state result.
+        Method browserTextEditorMethod;
+        boolean browserTextEditorMethodResolved;
         float browserWheelX;
         float browserWheelY;
 
@@ -303,6 +354,7 @@ public final class Entry implements IXposedHookLoadPackage {
         final Class<?> cls = leaf.getClass();
         synchronized (CANVAS_NATIVE_SLOP_HOOKED) {
             if (CANVAS_NATIVE_SLOP_HOOKED.containsKey(cls)) return true;
+            if (CANVAS_NATIVE_SHAPE_REJECTED.containsKey(cls)) return false;
             try {
                 if (cls.getSuperclass() != View.class) return false;
                 Method offsetGet = cls.getDeclaredMethod("getOffsetY");
@@ -415,6 +467,12 @@ public final class Entry implements IXposedHookLoadPackage {
                 });
                 CANVAS_NATIVE_SLOP_HOOKED.put(cls, slop);
                 return true;
+            } catch (NoSuchMethodException ex) {
+                CANVAS_NATIVE_SHAPE_REJECTED.put(cls, Boolean.TRUE);
+                return false;
+            } catch (NoSuchFieldException ex) {
+                CANVAS_NATIVE_SHAPE_REJECTED.put(cls, Boolean.TRUE);
+                return false;
             } catch (Throwable ex) {
                 return false;
             }
@@ -1380,8 +1438,8 @@ public final class Entry implements IXposedHookLoadPackage {
                 Activity a = (Activity) param.thisObject;
                 MotionEvent actual = (MotionEvent) param.args[0];
                 param.setObjectExtra(EXTRA_ACTUAL, actual);
-                onBefore(a, actual, param);
                 State s = state(a);
+                onBefore(a, actual, param, s);
 
                 // Chromium's native scale detector has a separate span-slop.
                 // On the first real two-finger MOVE, derive the *smallest constant*
@@ -1432,11 +1490,11 @@ public final class Entry implements IXposedHookLoadPackage {
                 Activity a = (Activity) param.thisObject;
                 Object o = param.getObjectExtra(EXTRA_ACTUAL);
                 MotionEvent actual = o instanceof MotionEvent ? (MotionEvent) o : (MotionEvent) param.args[0];
+                State s = state(a);
                 // DOWN has now traversed the real app/Chromium event path. If it
                 // focused an editable web node, arm the no-wheel guard immediately.
                 if (actual != null && actual.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    State s = state(a);
-                    if (s.down && s.browserMode && isBrowserTextEditor(s.browserContent)) {
+                    if (s.down && s.browserMode && isBrowserTextEditor(s)) {
                         s.browserEditableGuard = true;
                     }
                     if (s.down && s.browserMode) {
@@ -1453,24 +1511,24 @@ public final class Entry implements IXposedHookLoadPackage {
                         s.composeEditableGuard = isComposeTextEditorActive(s.composeHost);
                     }
                 }
-                finishDeferredCustomWheelPrefix(a, actual, state(a));
-                State afterState = state(a);
+                finishDeferredCustomWheelPrefix(a, actual, s);
+                updateLayeredPagerAfterDispatch(s, actual);
                 if (actual != null && actual.getActionMasked() == MotionEvent.ACTION_MOVE
-                        && afterState.down && !afterState.normalBypass
-                        && !afterState.multiTouch && !afterState.browserMode
-                        && afterState.normalRollbackDirectPrefix
-                        && afterState.normalScrollHost != null
-                        && afterState.normalLeafRoute == 0) {
+                        && s.down && !s.normalBypass
+                        && !s.multiTouch && !s.browserMode
+                        && s.normalRollbackDirectPrefix
+                        && s.normalScrollHost != null
+                        && s.normalLeafRoute == 0) {
                     // No owner GestureDetector was seen during the first real
                     // MOVE. Keep the original direct-prefix fallback for views
                     // that genuinely lack a framework gesture listener.
-                    afterState.normalLeafRoute = 2;
-                    applyNormalDirectVector(afterState,
-                            actual.getRawX() - afterState.downRawX,
-                            actual.getRawY() - afterState.downRawY);
+                    s.normalLeafRoute = 2;
+                    applyNormalDirectVector(s,
+                            actual.getRawX() - s.downRawX,
+                            actual.getRawY() - s.downRawY);
                 }
-                state(a).normalDirectCrossing = false;
-                onAfter(a, actual);
+                s.normalDirectCrossing = false;
+                onAfter(a, actual, s);
                 Object amplifiedObj = param.getObjectExtra(EXTRA_DISPATCH_PINCH);
                 if (amplifiedObj instanceof MotionEvent) {
                     param.args[0] = actual;
@@ -1487,9 +1545,9 @@ public final class Entry implements IXposedHookLoadPackage {
         });
     }
 
-    private static void onBefore(Activity a, MotionEvent e, XC_MethodHook.MethodHookParam param) {
+    private static void onBefore(Activity a, MotionEvent e,
+            XC_MethodHook.MethodHookParam param, State s) {
         int action = e.getActionMasked();
-        State s = state(a);
 
         if (action == MotionEvent.ACTION_DOWN) {
             resetForDown(s);
@@ -1569,8 +1627,15 @@ public final class Entry implements IXposedHookLoadPackage {
                         // Only leaves without an owning framework detector get
                         // the former reversible visual direct-prefix fallback.
                         View leafDirect = findCustomLeafDirectScrollHost(s.target);
-                        if (leafDirect != null
-                                && installNativeCanvasImmediateTouch(leafDirect)) {
+                        // A native equation/workspace canvas may scroll using
+                        // its OWN offset (getOffsetY/setOffsetY) while leaving
+                        // View.canScrollVertically() false. The previous path
+                        // rejected such canvases before the native capability
+                        // check could run. Probe the touched leaf independently
+                        // of View.canScroll*; the strict structural and slop
+                        // field checks in installNativeCanvasImmediateTouch()
+                        // still fail closed for unrelated views.
+                        if (installNativeCanvasImmediateTouch(s.target)) {
                             // One native owner from DOWN to UP. Bypass every
                             // generic leaf prefix, direct View.scrollBy() and
                             // framework onScroll injection in this gesture.
@@ -1593,6 +1658,21 @@ public final class Entry implements IXposedHookLoadPackage {
                             // that happens to contain Compose elsewhere.
                             s.normalWheelHost = findCustomWheelScrollHostAtPoint(
                                     decor, s.downRawX, s.downRawY);
+                            // A previously identified layered pager can return
+                            // with one child recycled, or with equal page
+                            // translations. Recheck its learned structure even
+                            // when another custom wheel candidate is present.
+                            View layered = findLayeredHorizontalPagerAtPoint(
+                                    decor, s.downRawX, s.downRawY, 0);
+                            if (layered != null) {
+                                s.normalWheelHost = null;
+                                s.normalPagerHost = layered;
+                                s.layeredPagerPrefix = true;
+                                s.normalPagerStartScrollX = layered.getScrollX();
+                                int threshold = originalTouchSlopPx;
+                                s.normalPagerSlopPx = threshold > 0
+                                        ? (float) threshold : Math.max(1f, s.radiusPx);
+                            }
                             if (s.normalWheelHost != null) {
                                 if (isCustomHorizontalPagerHost(s.normalWheelHost)) {
                                     s.normalPagerHost = s.normalWheelHost;
@@ -1634,6 +1714,7 @@ public final class Entry implements IXposedHookLoadPackage {
             // Do not synthesize wheel motion during multitouch. Let the app own
             // the complete gesture from the same real touch stream.
             if (!s.orthogonalCardNativeStarted) restoreOrthogonalCardPrefix(s);
+            if (s.layeredPagerPrefix) restoreNormalPagerPrefix(s);
             s.multiTouch = true;
             s.normalBypass = true;
             return;
@@ -1864,7 +1945,7 @@ public final class Entry implements IXposedHookLoadPackage {
         // View.onCheckIsTextEditor(). Once an editable node is active, keep this
         // gesture completely free of synthetic ACTION_SCROLL events. A wheel event
         // during an insertion long-press can dismiss/suppress the Paste popup.
-        if (!s.browserEditableGuard && isBrowserTextEditor(s.browserContent)) {
+        if (!s.browserEditableGuard && isBrowserTextEditor(s)) {
             s.browserEditableGuard = true;
         }
 
@@ -1992,11 +2073,21 @@ public final class Entry implements IXposedHookLoadPackage {
         }
     }
 
-    private static boolean isBrowserTextEditor(View content) {
-        if (content == null) return false;
+    private static boolean isBrowserTextEditor(State s) {
+        if (s == null || s.browserContent == null) return false;
+        if (!s.browserTextEditorMethodResolved) {
+            s.browserTextEditorMethodResolved = true;
+            try {
+                // Same public lookup as v1.2, once per gesture instead of MOVE.
+                s.browserTextEditorMethod =
+                        s.browserContent.getClass().getMethod("onCheckIsTextEditor");
+            } catch (Throwable ignored) {
+                s.browserTextEditorMethod = null;
+            }
+        }
+        if (s.browserTextEditorMethod == null) return false;
         try {
-            Method m = content.getClass().getMethod("onCheckIsTextEditor");
-            Object r = m.invoke(content);
+            Object r = s.browserTextEditorMethod.invoke(s.browserContent);
             return r instanceof Boolean && ((Boolean) r).booleanValue();
         } catch (Throwable ignored) {
             return false;
@@ -2013,8 +2104,7 @@ public final class Entry implements IXposedHookLoadPackage {
         final View content = s.browserContent;
         if (content == null) return;
         final long token = s.downTime;
-        final long[] delays = new long[] {0L, 16L, 48L, 96L, 180L, 320L};
-        for (int i = 0; i < delays.length; i++) {
+        for (int i = 0; i < EDITABLE_RECHECK_DELAYS_MS.length; i++) {
             try {
                 content.postDelayed(new Runnable() {
                     @Override
@@ -2023,9 +2113,9 @@ public final class Entry implements IXposedHookLoadPackage {
                                 || s.browserContent != content || s.browserEditableGuard) {
                             return;
                         }
-                        if (isBrowserTextEditor(content)) s.browserEditableGuard = true;
+                        if (isBrowserTextEditor(s)) s.browserEditableGuard = true;
                     }
-                }, delays[i]);
+                }, EDITABLE_RECHECK_DELAYS_MS[i]);
             } catch (Throwable ignored) {
             }
         }
@@ -2045,9 +2135,32 @@ public final class Entry implements IXposedHookLoadPackage {
         applyBrowserWheelVector(a, s, touch, dx * scale, dy * scale);
     }
 
-    private static void onAfter(Activity a, MotionEvent e) {
+    private static void updateLayeredPagerAfterDispatch(State s, MotionEvent actual) {
+        if (actual == null || !s.layeredPagerPrefix || s.normalPagerHost == null) return;
+        int action = actual.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE && s.normalNativeStarted) {
+            float dx = actual.getRawX() - s.downRawX;
+            float dy = actual.getRawY() - s.downRawY;
+            float r = Math.max(1f, s.normalPagerSlopPx);
+            if (Math.abs(dx) > Math.abs(dy) * 2f) {
+                // Native drag deliberately discards its first r px.
+                // Fade the independent drawing prefix over 8r, avoiding
+                // a snap when the native owner intercepts the gesture.
+                float remaining = Math.max(0f,
+                        1f - (Math.abs(dx) - r) / (8f * r));
+                applyNormalPagerPrefix(s, Math.signum(dx) * r * remaining);
+            } else {
+                restoreNormalPagerPrefix(s);
+            }
+        } else if (action == MotionEvent.ACTION_UP
+                || action == MotionEvent.ACTION_CANCEL
+                || action == MotionEvent.ACTION_POINTER_DOWN) {
+            restoreNormalPagerPrefix(s);
+        }
+    }
+
+    private static void onAfter(Activity a, MotionEvent e, State s) {
         int action = e.getActionMasked();
-        State s = state(a);
 
         if (chromiumProcess && (action == MotionEvent.ACTION_CANCEL
                 || action == MotionEvent.ACTION_UP)) {
@@ -2063,6 +2176,7 @@ public final class Entry implements IXposedHookLoadPackage {
     }
 
     private static void resetForDown(State s) {
+        if (s.layeredPagerPrefix) restoreNormalPagerPrefix(s);
         restoreDirectFraction(s);
         s.down = false;
         s.multiTouch = false;
@@ -2102,6 +2216,7 @@ public final class Entry implements IXposedHookLoadPackage {
         s.normalPagerAppliedFingerX = 0;
         s.normalPagerSlopPx = 0f;
         s.normalPagerFullCrossing = false;
+        s.layeredPagerPrefix = false;
         s.composeHost = null;
         s.composeWheelX = 0f;
         s.composeWheelY = 0f;
@@ -2112,6 +2227,8 @@ public final class Entry implements IXposedHookLoadPackage {
         s.browserNativeStarted = false;
         s.browserBypass = false;
         s.browserContent = null;
+        s.browserTextEditorMethod = null;
+        s.browserTextEditorMethodResolved = false;
         s.browserWheelX = 0f;
         s.browserWheelY = 0f;
         s.browserPinchTracking = false;
@@ -2123,6 +2240,7 @@ public final class Entry implements IXposedHookLoadPackage {
     }
 
     private static void cleanupNormalState(State s) {
+        if (s.layeredPagerPrefix) restoreNormalPagerPrefix(s);
         restoreDirectFraction(s);
         s.down = false;
         s.horizontalGestureBarrier = null;
@@ -2160,6 +2278,7 @@ public final class Entry implements IXposedHookLoadPackage {
         s.normalPagerAppliedFingerX = 0;
         s.normalPagerSlopPx = 0f;
         s.normalPagerFullCrossing = false;
+        s.layeredPagerPrefix = false;
         s.composeHost = null;
         s.composeWheelX = 0f;
         s.composeWheelY = 0f;
@@ -2174,6 +2293,8 @@ public final class Entry implements IXposedHookLoadPackage {
         s.browserNativeStarted = false;
         s.browserBypass = false;
         s.browserContent = null;
+        s.browserTextEditorMethod = null;
+        s.browserTextEditorMethodResolved = false;
         s.browserWheelX = 0f;
         s.browserWheelY = 0f;
         s.browserPinchTracking = false;
@@ -2578,6 +2699,96 @@ public final class Entry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * Locate a native swiping ViewGroup which reports no canScrollHorizontally()
+     * but draws two same-type, large overlapping page views using translationX.
+     * No package name or app class name participates in this decision.
+     * The scan runs only on ACTION_DOWN and is capped in depth/child count.
+     */
+    private static View findLayeredHorizontalPagerAtPoint(
+            View root, float rawX, float rawY, int depth) {
+        if (root == null || depth > 12 || root.getVisibility() != View.VISIBLE
+                || !contains(root, rawX, rawY) || !(root instanceof ViewGroup)) {
+            return null;
+        }
+        ViewGroup group = (ViewGroup) root;
+        int count = Math.min(group.getChildCount(), 40);
+        for (int i = count - 1; i >= 0; --i) {
+            View candidate = findLayeredHorizontalPagerAtPoint(
+                    group.getChildAt(i), rawX, rawY, depth + 1);
+            if (candidate != null) return candidate;
+        }
+        if (!hasCustomInterceptHandler(group.getClass())
+                || !hasCustomTouchHandler(group.getClass())) {
+            return null;
+        }
+        int minWidth = Math.max(1, group.getWidth() / 2);
+        int minHeight = Math.max(1, group.getWidth() / 3);
+
+        // Once a *strong* page pair was observed, accept its distinct page
+        // class even after menu navigation leaves only one visible page or
+        // resets both translations. Do not require clickable=true here: that
+        // flag can change during temporary navigation/selection modes.
+        Class<?> learnedPage;
+        synchronized (LEARNED_LAYERED_PAGERS) {
+            learnedPage = LEARNED_LAYERED_PAGERS.get(group.getClass());
+        }
+        if (learnedPage != null) {
+            int[] loc = screenLocationBuffer();
+            group.getLocationOnScreen(loc);
+            float localY = rawY - loc[1] + group.getScrollY();
+            for (int i = 0; i < count; ++i) {
+                View page = group.getChildAt(i);
+                if (page != null && page.getClass() == learnedPage
+                        && page.getVisibility() == View.VISIBLE
+                        && page.getWidth() >= minWidth
+                        && page.getHeight() >= minHeight
+                        && localY >= page.getTop()
+                        && localY < page.getTop() + page.getHeight()) {
+                    return group;
+                }
+            }
+        }
+        if (canScrollEitherHorizontal(group) || count < 2) return null;
+        for (int i = 0; i < count; ++i) {
+            View a = group.getChildAt(i);
+            if (a == null || a.getVisibility() != View.VISIBLE
+                    || a.getWidth() < minWidth || a.getHeight() < minHeight
+                    || !a.isClickable() || !hasCustomTouchHandler(a.getClass())) {
+                continue;
+            }
+            for (int j = i + 1; j < count; ++j) {
+                View b = group.getChildAt(j);
+                if (b == null || b.getVisibility() != View.VISIBLE
+                        || a.getClass() != b.getClass()
+                        || b.getWidth() < minWidth || b.getHeight() < minHeight
+                        || !b.isClickable()) continue;
+                int width = Math.min(a.getWidth(), b.getWidth());
+                if (Math.abs(a.getLeft() - b.getLeft()) > width / 8
+                        || Math.abs(a.getTop() - b.getTop()) > minHeight / 4) {
+                    continue;
+                }
+                // One page is visibly offset: distinguish a true card
+                // carousel from unrelated overlaid controls.
+                if (Math.abs(a.getTranslationX() - b.getTranslationX())
+                        < width * 0.20f) continue;
+                // The finger is in the page band, not in unrelated controls
+                // elsewhere in this full-window custom ViewGroup.
+                int[] loc = screenLocationBuffer();
+                group.getLocationOnScreen(loc);
+                float localY = rawY - loc[1] + group.getScrollY();
+                if (localY < Math.min(a.getTop(), b.getTop())
+                        || localY >= Math.max(a.getTop() + a.getHeight(),
+                                b.getTop() + b.getHeight())) continue;
+                synchronized (LEARNED_LAYERED_PAGERS) {
+                    LEARNED_LAYERED_PAGERS.put(group.getClass(), a.getClass());
+                }
+                return group;
+            }
+        }
+        return null;
+    }
+
     private static boolean isCustomHorizontalPagerHost(View host) {
         if (host == null || !(host instanceof ViewGroup)) return false;
         try {
@@ -2653,7 +2864,8 @@ public final class Entry implements IXposedHookLoadPackage {
         if (host == null) return;
         int targetFingerX = Math.round(fingerX);
         if (targetFingerX == s.normalPagerAppliedFingerX) return;
-        if (targetFingerX != 0 && !s.normalPagerFullCrossing) {
+        if (targetFingerX != 0 && !s.normalPagerFullCrossing
+                && !s.layeredPagerPrefix) {
             try {
                 int dir = targetFingerX > 0 ? -1 : 1;
                 if (!host.canScrollHorizontally(dir)) targetFingerX = 0;
@@ -2920,20 +3132,12 @@ public final class Entry implements IXposedHookLoadPackage {
         // AbsListView/ListView/GridView do not scroll their adapter contents via
         // View.scrollBy(); that only changes the View's own scrollY.  Their
         // immediate pixel API is scrollListBy(int), available since API 19.
-        if (isAbsListViewClass(host.getClass())) {
+        if (host instanceof AbsListView) {
             try {
-                Method m = host.getClass().getMethod("scrollListBy", Integer.TYPE);
-                m.invoke(host, Integer.valueOf(dy));
+                ((AbsListView) host).scrollListBy(dy);
                 return true;
             } catch (Throwable ignored) {
-                try {
-                    Class<?> c = Class.forName("android.widget.AbsListView");
-                    Method m = c.getMethod("scrollListBy", Integer.TYPE);
-                    m.invoke(host, Integer.valueOf(dy));
-                    return true;
-                } catch (Throwable ignored2) {
-                    return false;
-                }
+                return false;
             }
         }
         try {
@@ -2942,18 +3146,6 @@ public final class Entry implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             return false;
         }
-    }
-
-    private static boolean isAbsListViewClass(Class<?> start) {
-        Class<?> c = start;
-        while (c != null) {
-            try {
-                if ("android.widget.AbsListView".equals(c.getName())) return true;
-            } catch (Throwable ignored) {
-            }
-            try { c = c.getSuperclass(); } catch (Throwable t) { c = null; }
-        }
-        return false;
     }
 
     private static boolean isNormalHostNativeSlopCrossed(
@@ -3179,8 +3371,12 @@ public final class Entry implements IXposedHookLoadPackage {
         float incX = wantedX - s.browserWheelX;
         float incY = wantedY - s.browserWheelY;
         if (Math.abs(incX) < 0.0001f && Math.abs(incY) < 0.0001f) return;
-        // Mouse HSCROLL's positive axis moves content opposite to finger drag.
-        // Chromium uses the same convention regardless of browser package.
+        // Chromium versions differ in whether they negate horizontal wheel
+        // deltas from a physical mouse. Use a mouse-source, finger-tool wheel
+        // for our finger-derived prefix: older engines retain their original
+        // horizontal sign, while newer engines omit the mouse-only inversion.
+        // SOURCE_MOUSE keeps ACTION_SCROLL compatible with older ContentView
+        // implementations which require SOURCE_CLASS_POINTER.
         boolean wheelApplied = sendWheelPreScroll(a, s.browserContent, touch, incX, incY,
                 true);
         if (wheelApplied) {
@@ -3196,29 +3392,38 @@ public final class Entry implements IXposedHookLoadPackage {
 
     private static boolean sendWheelPreScroll(
             Activity a, View host, MotionEvent touch, float pixelDx, float pixelDy,
-            boolean invertHorizontal) {
+            boolean fingerDerivedBrowserWheel) {
         if (host == null) return false;
         MotionEvent wheel = null;
         try {
-            float fx = scaledScrollFactor(a, false);
-            float fy = scaledScrollFactor(a, true);
-            if (fx <= 0f) fx = 64f;
-            if (fy <= 0f) fy = 64f;
+            // Public API since 26 (the module's minimum SDK): no reflection.
+            float fx = 64f, fy = 64f;
+            try {
+                ViewConfiguration vc = ViewConfiguration.get(a);
+                float x = vc.getScaledHorizontalScrollFactor();
+                float y = vc.getScaledVerticalScrollFactor();
+                if (x > 0f) fx = x;
+                if (y > 0f) fy = y;
+            } catch (Throwable ignored) {
+                // Preserve v1.2's 64px fallback.
+            }
 
-            int[] loc = new int[2];
+            int[] loc = screenLocationBuffer();
             host.getLocationOnScreen(loc);
-            MotionEvent.PointerProperties pp = new MotionEvent.PointerProperties();
-            pp.id = 0;
-            pp.toolType = 3; // TOOL_TYPE_MOUSE
-            MotionEvent.PointerCoords pc = new MotionEvent.PointerCoords();
+            WheelScratch scratch = wheelScratch();
+            MotionEvent.PointerProperties pp = scratch.property;
+            // Only horizontal browser prefixes use the finger-derived wheel.
+            // Keep pure vertical scrolling byte-for-byte equivalent to v1.1.
+            pp.toolType = fingerDerivedBrowserWheel && Math.abs(pixelDx) > 0.0001f
+                    ? 1 : 3; // TOOL_TYPE_FINGER / TOOL_TYPE_MOUSE
+            MotionEvent.PointerCoords pc = scratch.coord;
             pc.x = touch.getRawX() - loc[0];
             pc.y = touch.getRawY() - loc[1];
-            pc.setAxisValue(10, (invertHorizontal ? -pixelDx : pixelDx) / fx); // AXIS_HSCROLL
+            pc.setAxisValue(10, pixelDx / fx); // AXIS_HSCROLL, natural finger sign
             pc.setAxisValue(9, pixelDy / fy);  // AXIS_VSCROLL
-            MotionEvent.PointerProperties[] pps = new MotionEvent.PointerProperties[] { pp };
-            MotionEvent.PointerCoords[] pcs = new MotionEvent.PointerCoords[] { pc };
             wheel = MotionEvent.obtain(
-                    touch.getDownTime(), touch.getEventTime(), 8, 1, pps, pcs,
+                    touch.getDownTime(), touch.getEventTime(), 8, 1,
+                    scratch.properties, scratch.coords,
                     0, 0, 1f, 1f, 0, 0, 8194, 0); // ACTION_SCROLL, SOURCE_MOUSE
             return host.dispatchGenericMotionEvent(wheel);
         } catch (Throwable ignored) {
@@ -3226,19 +3431,6 @@ public final class Entry implements IXposedHookLoadPackage {
         } finally {
             if (wheel != null) wheel.recycle();
         }
-    }
-
-    private static float scaledScrollFactor(Activity a, boolean vertical) {
-        try {
-            Object vc = ViewConfiguration.get(a);
-            String name = vertical ? "getScaledVerticalScrollFactor"
-                    : "getScaledHorizontalScrollFactor";
-            Method m = vc.getClass().getMethod(name);
-            Object r = m.invoke(vc);
-            if (r instanceof Number) return ((Number) r).floatValue();
-        } catch (Throwable ignored) {
-        }
-        return 64f;
     }
 
     private static View findNativeWebContentSurface(View leaf) {
@@ -3436,7 +3628,7 @@ public final class Entry implements IXposedHookLoadPackage {
 
     private static boolean contains(View v, float rawX, float rawY) {
         try {
-            int[] loc = new int[2];
+            int[] loc = screenLocationBuffer();
             v.getLocationOnScreen(loc);
             return rawX >= loc[0]
                     && rawY >= loc[1]

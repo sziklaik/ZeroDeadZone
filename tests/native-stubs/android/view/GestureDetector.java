@@ -1,2 +1,2 @@
 package android.view;
-public final class GestureDetector { }
+public class GestureDetector { }

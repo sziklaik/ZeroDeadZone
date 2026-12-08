@@ -35,7 +35,7 @@ public final class GenericChromiumRuntimeTest {
     }
     public static class NativeWebView extends ViewGroup {
         int wheels, direct;
-        float hx,vy;
+        float hx,vy; int source, toolType;
         NativeWebView(Context context){super(context);}
         @Override public void scrollBy(int x,int y){direct++;}
         @Override public void scrollTo(int x,int y){}
@@ -44,7 +44,8 @@ public final class GenericChromiumRuntimeTest {
         public int computeVerticalScrollRange(){return 1024;}
         @Override public boolean dispatchGenericMotionEvent(MotionEvent e){
             wheels++;
-            hx=e.pc.axes.get(10).floatValue();vy=e.pc.axes.get(9).floatValue();return true;
+            hx=e.pc.axes.get(10).floatValue();vy=e.pc.axes.get(9).floatValue();
+            source=e.getSource();toolType=e.getToolType(0);return true;
         }
     }
     public static class OrdinaryScrollView extends ViewGroup {
@@ -158,11 +159,29 @@ public final class GenericChromiumRuntimeTest {
         invoke("applyBrowserWheelVector",new Class<?>[]{Activity.class,st,MotionEvent.class,float.class,float.class},
                 new Activity(),s,new MotionEvent(MotionEvent.ACTION_MOVE,150f,200f,1L,2L),8f,10f);
         yes(content.wheels==1,"fallback must send one browser wheel");
-        yes(content.hx<0f&&content.vy>0f,"browser horizontal sign corrected irrespective of package");
+        yes(content.hx>0f&&content.vy>0f,"finger-derived browser wheel must retain natural horizontal sign");
+        yes(content.source==8194&&content.toolType==1,
+                "browser wheel must keep SOURCE_MOUSE pointer class but use TOOL_TYPE_FINGER");
+        // Engines before/after the Chromium mouse-HSCROLL sign change must
+        // now interpret the same prefix in the same direction.
+        float older = content.hx;
+        float newer = content.toolType==3 ? -content.hx : content.hx;
+        yes(older>0f&&newer>0f&&older==newer,
+                "old and new Chromium wheel direction must be identical");
         NativeWebView compose=new NativeWebView(new Context());
         invoke("sendWheelPreScroll",new Class<?>[]{Activity.class,View.class,MotionEvent.class,float.class,float.class},
                 new Activity(),compose,new MotionEvent(MotionEvent.ACTION_MOVE,150f,200f,1L,2L),8f,10f);
-        yes(compose.hx>0f,"non-browser generic wheel must retain v1.1 behavior");
+        yes(compose.hx>0f&&compose.toolType==3,
+                "non-browser generic wheel must retain the original mouse behavior");
+        // Browser wheel with no horizontal component must keep the old mouse
+        // tool type, so vertical scrolling has no v1.2 behavioral change.
+        Object verticalState=ctor.newInstance();
+        NativeWebView verticalWeb=new NativeWebView(new Context());
+        field(st,"browserContent").set(verticalState,verticalWeb);
+        invoke("applyBrowserWheelVector",new Class<?>[]{Activity.class,st,MotionEvent.class,float.class,float.class},
+                new Activity(),verticalState,new MotionEvent(MotionEvent.ACTION_MOVE,150f,200f,1L,3L),0f,10f);
+        yes(verticalWeb.wheels==1&&verticalWeb.toolType==3&&verticalWeb.hx==0f&&verticalWeb.vy>0f,
+                "pure vertical web scroll must preserve 1.1 mouse event semantics");
         System.out.println("PASS: generic browser horizontal sign, other wheel paths unchanged");
     }
     public static void main(String[] args)throws Throwable {
@@ -171,6 +190,6 @@ public final class GenericChromiumRuntimeTest {
         testProviderFallback();
         testWebViewAndOverlay();
         testWheelFallback();
-        System.out.println("PASS: ZeroDeadZone v1.1 Chromium capability test");
+        System.out.println("PASS: ZeroDeadZone v1.2 Chromium capability test");
     }
 }
