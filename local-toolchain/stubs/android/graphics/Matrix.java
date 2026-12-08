@@ -1,0 +1,1 @@
+package android.graphics; public class Matrix { public void setScale(float sx,float sy){} public boolean isIdentity(){return true;} public boolean invert(Matrix m){return true;} public void mapPoints(float[] p){} }

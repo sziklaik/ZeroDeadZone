@@ -1,0 +1,1 @@
+package android.content; public class ContentResolver { public java.io.OutputStream openOutputStream(android.net.Uri u) throws java.io.FileNotFoundException {return new java.io.ByteArrayOutputStream();} }

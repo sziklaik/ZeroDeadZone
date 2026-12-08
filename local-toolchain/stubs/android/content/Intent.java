@@ -1,0 +1,1 @@
+package android.content; public class Intent { public Intent(String s){} public Intent(Context c,Class<?> k){} public Intent addCategory(String s){return this;} public Intent setType(String s){return this;} public Intent putExtra(String k,String v){return this;} public android.net.Uri getData(){return null;} }

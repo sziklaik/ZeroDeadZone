@@ -1,0 +1,21 @@
+plugins { id 'com.android.application' }
+android {
+ namespace 'hu.sziklai.zerodeadzone'
+ compileSdk 34
+ defaultConfig { applicationId 'hu.sziklai.zerodeadzone.v100'; minSdk 26; targetSdk 28; versionCode 10000; versionName '1.0' }
+ compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+ signingConfigs {
+  aospTestkey {
+   storeFile rootProject.file('signing/aosp-testkey.p12')
+   storePassword 'android'
+   keyAlias 'android'
+   keyPassword 'android'
+   storeType 'PKCS12'
+  }
+ }
+ buildTypes {
+  release { minifyEnabled false; signingConfig signingConfigs.aospTestkey }
+  debug { signingConfig signingConfigs.aospTestkey }
+ }
+}
+dependencies { compileOnly 'de.robv.android.xposed:api:82' }

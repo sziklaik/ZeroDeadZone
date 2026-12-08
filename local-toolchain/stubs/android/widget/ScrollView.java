@@ -1,0 +1,1 @@
+package android.widget;public class ScrollView extends android.view.ViewGroup {public ScrollView(android.content.Context c){super(c);} public boolean canScrollVertically(int d){return true;} public void scrollTo(int x,int y){sx=x;sy=y;} }
